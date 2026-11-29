@@ -12,19 +12,39 @@ Use this helper when a skill needs thread-aware CodeRabbit PR feedback, not flat
 
 ## 1. Resolve Current PR
 
-Get the PR number for the current branch. Match the head repository as well as the branch, because `--head` can return same-named branches from other forks:
+Get the PR number for the current branch. Resolve the head repository from the branch's push remote, because the base repository can be the upstream while the PR head is the fork. Match both head repository and branch, and fail closed if the lookup fails:
 
 ```bash
+current_branch=$(git branch --show-current)
+remote=$(git config --get "branch.$current_branch.remote" || true)
+if [ -z "$remote" ] || [ "$remote" = "." ]; then
+  remote=origin
+fi
+head_slug=$(git remote get-url "$remote" | sed -E 's#^[^:]+://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')
+case "$head_slug" in
+  */*) ;;
+  *) echo "Failed to resolve head repository from remote $remote" >&2; exit 1 ;;
+esac
+head_owner=${head_slug%%/*}
+head_repo=${head_slug##*/}
+
 owner=$(gh repo view --json owner --jq '.owner.login')
 repo=$(gh repo view --json name --jq '.name')
-current_branch=$(git branch --show-current)
-prs=$(gh pr list --head "$current_branch" --state open --json number,headRepositoryOwner,headRepository)
-pr_number=$(jq -r --arg owner "$owner" --arg repo "$repo" '
+
+if ! prs=$(gh pr list --head "$head_owner:$current_branch" --state open --limit 1000 --json number,headRepositoryOwner,headRepository); then
+  echo "Failed to list pull requests" >&2
+  exit 1
+fi
+
+if ! pr_number=$(jq -r --arg owner "$head_owner" --arg repo "$head_repo" '
   [.[] | select(.headRepositoryOwner.login == $owner and .headRepository.name == $repo)]
   | if length == 1 then .[0].number
     elif length > 1 then "AMBIGUOUS"
     else "" end
-' <<<"$prs")
+' <<<"$prs"); then
+  echo "Failed to parse pull request list" >&2
+  exit 1
+fi
 
 if [ "$pr_number" = "AMBIGUOUS" ]; then
   echo "Multiple open PRs match this branch; ask the user to select one." >&2

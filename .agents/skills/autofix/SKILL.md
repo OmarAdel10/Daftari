@@ -66,19 +66,39 @@ Check: `git status` + check for unpushed commits
 
 ### Step 2: Resolve Current PR
 
-Resolve `owner`/`repo` and `pr_number`. Match the PR head repository as well as the branch so a same-named branch in another fork cannot be selected:
+Resolve the head repository from the branch's push remote, not from the base repository, so fork PRs are matched correctly. Then select the PR by both head repository and branch:
 
 ```bash
+current_branch=$(git branch --show-current)
+remote=$(git config --get "branch.$current_branch.remote" || true)
+if [ -z "$remote" ] || [ "$remote" = "." ]; then
+  remote=origin
+fi
+head_slug=$(git remote get-url "$remote" | sed -E 's#^[^:]+://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')
+case "$head_slug" in
+  */*) ;;
+  *) echo "Failed to resolve head repository from remote $remote" >&2; exit 1 ;;
+esac
+head_owner=${head_slug%%/*}
+head_repo=${head_slug##*/}
+
 owner=$(gh repo view --json owner --jq '.owner.login')
 repo=$(gh repo view --json name --jq '.name')
-current_branch=$(git branch --show-current)
-prs=$(gh pr list --head "$current_branch" --state open --json number,headRepositoryOwner,headRepository)
-pr_number=$(jq -r --arg owner "$owner" --arg repo "$repo" '
+
+if ! prs=$(gh pr list --head "$head_owner:$current_branch" --state open --limit 1000 --json number,headRepositoryOwner,headRepository); then
+  echo "Failed to list pull requests" >&2
+  exit 1
+fi
+
+if ! pr_number=$(jq -r --arg owner "$head_owner" --arg repo "$head_repo" '
   [.[] | select(.headRepositoryOwner.login == $owner and .headRepository.name == $repo)]
   | if length == 1 then .[0].number
     elif length > 1 then "AMBIGUOUS"
     else "" end
-' <<<"$prs")
+' <<<"$prs"); then
+  echo "Failed to parse pull request list" >&2
+  exit 1
+fi
 
 if [ "$pr_number" = "AMBIGUOUS" ]; then
   echo "Multiple open PRs match this branch; ask the user to select one." >&2
