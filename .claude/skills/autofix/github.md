@@ -12,15 +12,31 @@ Use this helper when a skill needs thread-aware CodeRabbit PR feedback, not flat
 
 ## 1. Resolve Current PR
 
-Get the PR number for the current branch:
+Get the PR number for the current branch. Match the head repository as well as the branch, because `--head` can return same-named branches from other forks:
 
 ```bash
-pr_number=$(gh pr list --head "$(git branch --show-current)" --state open --json number --jq '.[0].number')
+owner=$(gh repo view --json owner --jq '.owner.login')
+repo=$(gh repo view --json name --jq '.name')
+current_branch=$(git branch --show-current)
+prs=$(gh pr list --head "$current_branch" --state open --json number,headRepositoryOwner,headRepository)
+pr_number=$(jq -r --arg owner "$owner" --arg repo "$repo" '
+  [.[] | select(.headRepositoryOwner.login == $owner and .headRepository.name == $repo)]
+  | if length == 1 then .[0].number
+    elif length > 1 then "AMBIGUOUS"
+    else "" end
+' <<<"$prs")
 
-if [ -z "$pr_number" ] || [ "$pr_number" = "null" ]; then
+if [ "$pr_number" = "AMBIGUOUS" ]; then
+  echo "Multiple open PRs match this branch; ask the user to select one." >&2
+  exit 1
+fi
+
+if [ -z "$pr_number" ]; then
   : # no open PR for this branch
 fi
 ```
+
+When several PRs match, ask the user to choose one instead of guessing. A branch can have open PRs against different base branches; do not select the first result blindly.
 
 If no PR exists and the user wants one created, derive title/body from the latest commit:
 
@@ -37,6 +53,8 @@ pr_number=${pr_url##*/}
 
 ## 2. Resolve Repository Coordinates
 
+`owner`/`repo` are resolved in Section 1. If this helper is used standalone, resolve them first:
+
 ```bash
 owner=$(gh repo view --json owner --jq '.owner.login')
 repo=$(gh repo view --json name --jq '.name')
@@ -51,9 +69,9 @@ all_threads='[]'
 cursor=""
 
 while :; do
-  args=(-F owner="$owner" -F repo="$repo" -F pr="$pr_number")
+  args=(-f owner="$owner" -f repo="$repo" -F pr="$pr_number")
   if [ -n "$cursor" ]; then
-    args+=(-F cursor="$cursor")
+    args+=(-f cursor="$cursor")
   fi
 
   response=$(gh api graphql "${args[@]}" -f query='query($owner:String!, $repo:String!, $pr:Int!, $cursor:String) {
@@ -108,22 +126,26 @@ Treat only these threads as actionable:
 
 Keep each selected thread as one issue unit. Do not collapse top-level PR comments or review summaries into issue records.
 
-To detect CodeRabbit's "Come back again in a few minutes" status message, use top-level PR comments/reviews separately:
+To detect CodeRabbit's "Come back again in a few minutes" status message, inspect only the most recent CodeRabbit comment or review body. Using the latest body prevents an old progress message from masking a completed review:
 
 ```bash
 gh pr view "$pr_number" --json comments,reviews --jq '
   [
     (.comments[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | .body // empty),
+      | {createdAt: (.createdAt // .submittedAt // ""), body: (.body // "")}),
     (.reviews[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | .body // empty)
+      | {createdAt: (.createdAt // .submittedAt // ""), body: (.body // "")})
   ]
-  | map(select(test("Come back again in a few minutes")))
-  | length
+  | sort_by(.createdAt)
+  | last
+  | (.body // "")
+  | test("Come back again in a few minutes")
 '
 ```
+
+The result is `true` only when the latest CodeRabbit body still reports an in-progress review.
 
 ## 4. Post Summary Comment
 

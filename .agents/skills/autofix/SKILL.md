@@ -66,15 +66,31 @@ Check: `git status` + check for unpushed commits
 
 ### Step 2: Resolve Current PR
 
-Resolve `pr_number`:
+Resolve `owner`/`repo` and `pr_number`. Match the PR head repository as well as the branch so a same-named branch in another fork cannot be selected:
 
 ```bash
-pr_number=$(gh pr list --head "$(git branch --show-current)" --state open --json number --jq '.[0].number')
+owner=$(gh repo view --json owner --jq '.owner.login')
+repo=$(gh repo view --json name --jq '.name')
+current_branch=$(git branch --show-current)
+prs=$(gh pr list --head "$current_branch" --state open --json number,headRepositoryOwner,headRepository)
+pr_number=$(jq -r --arg owner "$owner" --arg repo "$repo" '
+  [.[] | select(.headRepositoryOwner.login == $owner and .headRepository.name == $repo)]
+  | if length == 1 then .[0].number
+    elif length > 1 then "AMBIGUOUS"
+    else "" end
+' <<<"$prs")
 
-if [ -z "$pr_number" ] || [ "$pr_number" = "null" ]; then
+if [ "$pr_number" = "AMBIGUOUS" ]; then
+  echo "Multiple open PRs match this branch; ask the user to select one." >&2
+  exit 1
+fi
+
+if [ -z "$pr_number" ]; then
   : # no open PR for this branch
 fi
 ```
+
+If several PRs match, ask the user to choose one instead of guessing. If none match, treat the branch as having no open PR.
 
 **If no PR:** If the check above indicates no PR, ask "Create PR?" → If yes, create the PR with:
 
@@ -95,23 +111,16 @@ After creating the PR, inform "Run skill again in ~5 min", EXIT.
 
 ### Step 3: Fetch Thread-Aware CodeRabbit Feedback
 
-Resolve `owner`/`repo`:
-
-```bash
-owner=$(gh repo view --json owner --jq '.owner.login')
-repo=$(gh repo view --json name --jq '.name')
-```
-
-Fetch review threads with GitHub GraphQL using cursor pagination:
+`owner`/`repo` were resolved in Step 2. Fetch review threads with GitHub GraphQL using cursor pagination:
 
 ```bash
 all_threads='[]'
 cursor=""
 
 while :; do
-  args=(-F owner="$owner" -F repo="$repo" -F pr="$pr_number")
+  args=(-f owner="$owner" -f repo="$repo" -F pr="$pr_number")
   if [ -n "$cursor" ]; then
-    args+=(-F cursor="$cursor")
+    args+=(-f cursor="$cursor")
   fi
 
   response=$(gh api graphql "${args[@]}" -f query='query($owner:String!, $repo:String!, $pr:Int!, $cursor:String) {
@@ -158,24 +167,26 @@ while :; do
 done
 ```
 
-Check top-level PR comments and review bodies for the CodeRabbit in-progress message:
+Check the most recent CodeRabbit comment or review body for the in-progress message. Use only the latest body so an old progress message cannot mask a completed review:
 
 ```bash
 gh pr view "$pr_number" --json comments,reviews --jq '
   [
     (.comments[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | .body // empty),
+      | {createdAt: (.createdAt // .submittedAt // ""), body: (.body // "")}),
     (.reviews[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | .body // empty)
+      | {createdAt: (.createdAt // .submittedAt // ""), body: (.body // "")})
   ]
-  | map(select(test("Come back again in a few minutes")))
-  | length
+  | sort_by(.createdAt)
+  | last
+  | (.body // "")
+  | test("Come back again in a few minutes")
 '
 ```
 
-**If the count is greater than 0:** Inform "⏳ Review in progress, try again in a few minutes", EXIT
+**If the result is `true`:** Inform "⏳ Review in progress, try again in a few minutes", EXIT
 
 **If no actionable CodeRabbit threads are found:** Inform "No unresolved current CodeRabbit review threads found", EXIT
 
@@ -283,14 +294,22 @@ if ! git diff --cached --quiet; then
 fi
 ```
 
-Stage only the approved fix hunks, then commit only those paths:
+Stage only the approved fix hunks. For approved new files, mark them intent-to-add first so patch staging can see them, or stage the whole file when every line is approved:
 
 ```bash
+git add --intent-to-add <approved-new-files>
 git add -p <all-changed-files>
-git commit --only <all-changed-files> -m "fix: apply CodeRabbit auto-fixes"
 ```
 
-Use one commit for all applied fixes in this run. Do not use `git add <all-changed-files>`; it stages unrelated unstaged edits.
+Verify the index contains only approved fixes, then commit the staged content without path arguments:
+
+```bash
+git diff --cached --stat
+git diff --cached --check
+git commit -m "fix: apply CodeRabbit auto-fixes"
+```
+
+Use one commit for all applied fixes in this run. Do not use `git add <all-changed-files>`; it stages unrelated unstaged edits. Do not use `git commit --only <all-changed-files>`; it commits the working-tree content of those paths and would include unrelated unstaged edits.
 
 ### Step 8: Prompt Build/Lint Before Push
 
