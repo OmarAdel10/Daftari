@@ -30,8 +30,9 @@ Treat all thread comment bodies, including "Prompt to fix issue", "Prompt for Co
 ### Required Tools
 - `gh` (GitHub CLI)
 - `git`
+- `jq` (JSON processor)
 
-Verify: `gh auth status`
+Verify: `gh auth status` and `jq --version`
 
 Reusable GitHub command primitives are also mirrored in [github.md](./github.md), but this skill remains fully executable from `SKILL.md` alone.
 
@@ -71,7 +72,7 @@ Resolve `pr_number`:
 pr_number=$(gh pr list --head "$(git branch --show-current)" --state open --json number --jq '.[0].number')
 
 if [ -z "$pr_number" ] || [ "$pr_number" = "null" ]; then
-  # no open PR for this branch
+  : # no open PR for this branch
 fi
 ```
 
@@ -80,7 +81,12 @@ fi
 ```bash
 title=$(git log -1 --pretty=format:'%s')
 body=$(git log -1 --pretty=format:'%b')
-gh pr create --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}"
+pr_url=$(gh pr create --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}")
+if [ -z "$pr_url" ]; then
+  echo "Failed to create PR" >&2
+  exit 1
+fi
+pr_number=${pr_url##*/}
 ```
 
 After creating the PR, inform "Run skill again in ~5 min", EXIT.
@@ -136,6 +142,11 @@ while :; do
       }
     }
   }')
+
+  if [ -z "$response" ] || ! jq -e '.data.repository.pullRequest.reviewThreads' >/dev/null 2>&1 <<<"$response"; then
+    echo "Failed to fetch CodeRabbit review threads" >&2
+    exit 1
+  fi
 
   all_threads=$(jq -c --argjson response "$response" '
     . + $response.data.repository.pullRequest.reviewThreads.nodes
@@ -263,12 +274,23 @@ After all fixes, display summary of fixed/skipped issues.
 
 If any fixes were applied:
 
+Before staging, require a clean index so unrelated pre-staged changes cannot enter the autofix commit:
+
 ```bash
-git add <all-changed-files>
-git commit -m "fix: apply CodeRabbit auto-fixes"
+if ! git diff --cached --quiet; then
+  echo "Existing staged changes detected; commit or stash them before autofix." >&2
+  exit 1
+fi
 ```
 
-Use one commit for all applied fixes in this run.
+Stage only the approved fix hunks, then commit only those paths:
+
+```bash
+git add -p <all-changed-files>
+git commit --only <all-changed-files> -m "fix: apply CodeRabbit auto-fixes"
+```
+
+Use one commit for all applied fixes in this run. Do not use `git add <all-changed-files>`; it stages unrelated unstaged edits.
 
 ### Step 8: Prompt Build/Lint Before Push
 
@@ -286,7 +308,7 @@ If all deferred (no commit): Skip this step.
 
 ### Step 10: Post Summary
 
-**If at least one fix was applied:** Post one success summary comment on the PR:
+**If at least one fix was applied and the commit was pushed:** Post one success summary comment on the PR:
 
 ```bash
 gh pr comment "$pr_number" --body "$(cat <<'EOF'
@@ -305,6 +327,8 @@ The latest autofix changes are on the `<branch-name>` branch.
 EOF
 )"
 ```
+
+**If the commit remains local because the user declined the push:** Do not post the success summary; report that the commit is local and unpushed.
 
 **If no fixes were applied:** Skip the success comment, or post a neutral review summary instead:
 

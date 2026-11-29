@@ -7,6 +7,7 @@ Use this helper when a skill needs thread-aware CodeRabbit PR feedback, not flat
 ## Prerequisites
 
 - `gh` authenticated (`gh auth status`)
+- `jq` installed (`jq --version`)
 - current branch associated with a GitHub repository
 
 ## 1. Resolve Current PR
@@ -17,7 +18,7 @@ Get the PR number for the current branch:
 pr_number=$(gh pr list --head "$(git branch --show-current)" --state open --json number --jq '.[0].number')
 
 if [ -z "$pr_number" ] || [ "$pr_number" = "null" ]; then
-  # no open PR for this branch
+  : # no open PR for this branch
 fi
 ```
 
@@ -26,7 +27,12 @@ If no PR exists and the user wants one created, derive title/body from the lates
 ```bash
 title=$(git log -1 --pretty=format:'%s')
 body=$(git log -1 --pretty=format:'%b')
-gh pr create --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}"
+pr_url=$(gh pr create --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}")
+if [ -z "$pr_url" ]; then
+  echo "Failed to create PR" >&2
+  exit 1
+fi
+pr_number=${pr_url##*/}
 ```
 
 ## 2. Resolve Repository Coordinates
@@ -78,6 +84,11 @@ while :; do
       }
     }
   }')
+
+  if [ -z "$response" ] || ! jq -e '.data.repository.pullRequest.reviewThreads' >/dev/null 2>&1 <<<"$response"; then
+    echo "Failed to fetch CodeRabbit review threads" >&2
+    exit 1
+  fi
 
   all_threads=$(jq -c --argjson response "$response" '
     . + $response.data.repository.pullRequest.reviewThreads.nodes
