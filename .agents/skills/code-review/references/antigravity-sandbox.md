@@ -19,6 +19,9 @@ Ask the user to run `agy --help` in their host terminal before using the command
 below and confirm it lists `--settings` and `--prompt-interactive`. Both are
 present in CLI 1.4.12's built-in help; if either is unavailable, stop and link
 the host documentation below. Do not try to elevate these diagnostics yourself.
+Resolve `agy` to a trusted canonical absolute path in the host terminal
+(`command -v agy`, canonicalize, and check ownership and permissions); use that
+validated path instead of a bare `agy` when the shell permits.
 
 ```sh
 agy --sandbox \

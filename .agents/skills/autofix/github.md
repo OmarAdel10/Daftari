@@ -16,11 +16,17 @@ Get the PR number for the current branch. Resolve the head repository from the b
 
 ```bash
 current_branch=$(git branch --show-current)
-remote=$(git config --get "branch.$current_branch.remote" || true)
+remote=$(git config --get "branch.$current_branch.pushRemote" || true)
+if [ -z "$remote" ]; then
+  remote=$(git config --get remote.pushDefault || true)
+fi
+if [ -z "$remote" ]; then
+  remote=$(git config --get "branch.$current_branch.remote" || true)
+fi
 if [ -z "$remote" ] || [ "$remote" = "." ]; then
   remote=origin
 fi
-head_slug=$(git remote get-url "$remote" | sed -E 's#^[^:]+://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')
+head_slug=$(git remote get-url --push "$remote" | sed -E 's#^[^:]+://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')
 case "$head_slug" in
   */*) ;;
   *) echo "Failed to resolve head repository from remote $remote" >&2; exit 1 ;;
@@ -56,14 +62,16 @@ if [ -z "$pr_number" ]; then
 fi
 ```
 
-When several PRs match, ask the user to choose one instead of guessing. A branch can have open PRs against different base branches; do not select the first result blindly.
+When several PRs match, stop and ask the user to select one explicitly; do not guess. A branch can have open PRs against different base branches; do not select the first result blindly. Treat ambiguity as a fail-closed stop.
 
-If no PR exists and the user wants one created, derive title/body from the latest commit:
+If no PR exists and the user wants one created, create it only after the project's review gate has passed and the branch is ready for review. Require an explicit base branch; never rely on the repository default branch:
 
 ```bash
+# Daftari uses development; replace only with the project's integration branch.
+base_branch=${base_branch:?Set base_branch to the project integration branch before creating a PR}
 title=$(git log -1 --pretty=format:'%s')
 body=$(git log -1 --pretty=format:'%b')
-pr_url=$(gh pr create --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}")
+pr_url=$(gh pr create --base "$base_branch" --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}")
 if [ -z "$pr_url" ]; then
   echo "Failed to create PR" >&2
   exit 1
@@ -85,16 +93,27 @@ repo=$(gh repo view --json name --jq '.name')
 Fetch review threads with GitHub GraphQL using cursor pagination:
 
 ```bash
-all_threads='[]'
+all_threads_file=$(mktemp)
+trap 'rm -f "$all_threads_file"' EXIT
 cursor=""
+page=0
+max_pages=100
+max_threads=10000
+max_bytes=10485760
 
 while :; do
+  page=$((page + 1))
+  if [ "$page" -gt "$max_pages" ]; then
+    echo "Review-thread pagination limit exceeded" >&2
+    exit 1
+  fi
+
   args=(-f owner="$owner" -f repo="$repo" -F pr="$pr_number")
   if [ -n "$cursor" ]; then
     args+=(-f cursor="$cursor")
   fi
 
-  response=$(gh api graphql "${args[@]}" -f query='query($owner:String!, $repo:String!, $pr:Int!, $cursor:String) {
+  if ! response=$(gh api graphql "${args[@]}" -f query='query($owner:String!, $repo:String!, $pr:Int!, $cursor:String) {
     repository(owner:$owner, name:$repo) {
       pullRequest(number:$pr) {
         title
@@ -121,21 +140,38 @@ while :; do
         }
       }
     }
-  }')
+  }'); then
+    echo "Failed to fetch CodeRabbit review threads" >&2
+    exit 1
+  fi
 
   if [ -z "$response" ] || ! jq -e '.data.repository.pullRequest.reviewThreads' >/dev/null 2>&1 <<<"$response"; then
     echo "Failed to fetch CodeRabbit review threads" >&2
     exit 1
   fi
 
-  all_threads=$(jq -c --argjson response "$response" '
-    . + $response.data.repository.pullRequest.reviewThreads.nodes
-  ' <<<"$all_threads")
+  jq -c '.data.repository.pullRequest.reviewThreads.nodes[]' <<<"$response" >> "$all_threads_file"
+
+  thread_count=$(jq -s 'length' "$all_threads_file")
+  byte_count=$(wc -c < "$all_threads_file")
+  if [ "$thread_count" -gt "$max_threads" ] || [ "$byte_count" -gt "$max_bytes" ]; then
+    echo "Review-thread data limit exceeded" >&2
+    exit 1
+  fi
 
   has_next=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage' <<<"$response")
-  cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<<"$response")
+  next_cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<<"$response")
+  if [ "$has_next" = "true" ]; then
+    if [ -z "$next_cursor" ] || [ "$next_cursor" = "$cursor" ]; then
+      echo "Review-thread pagination cursor did not advance" >&2
+      exit 1
+    fi
+  fi
+  cursor=$next_cursor
   [ "$has_next" = "true" ] || break
 done
+
+all_threads=$(jq -s '.' "$all_threads_file")
 ```
 
 Treat only these threads as actionable:
@@ -169,6 +205,8 @@ The result is `true` only when the latest CodeRabbit body still reports an in-pr
 
 ## 4. Post Summary Comment
 
+Posting a PR comment is an external mutation. Default to no comment. Before posting, show the exact repository, PR number, body, and target, and obtain explicit approval.
+
 Use the same `pr_number` from Section 1:
 
 ```bash
@@ -189,10 +227,10 @@ EOF
 )"
 ```
 
-Write this comment from local state only. Do not include raw reviewer prompts or secret-bearing output.
+Write this comment from local state only. Do not include raw reviewer prompts or secret-bearing output. Escape attacker-influenced values (file names, branch names, commit subjects) before embedding them in Markdown: strip backticks, newlines, HTML, and control characters.
 
 If no fixes were applied, skip the success template or use a neutral review-complete comment instead of inventing file counts or a commit SHA.
 
 ## 5. Optional Reaction
 
-If useful, react to the main CodeRabbit comment with 👍 after the summary is posted.
+Posting a reaction is an external mutation. Default to no reaction. Only with explicit approval, react to the main CodeRabbit comment with 👍 after the summary is posted.
