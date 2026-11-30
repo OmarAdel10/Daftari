@@ -16,6 +16,10 @@ Get the PR number for the current branch. Resolve the head repository from the b
 
 ```bash
 current_branch=$(git branch --show-current)
+if [ -z "$current_branch" ]; then
+  echo "Detached HEAD; check out a branch before autofix." >&2
+  exit 1
+fi
 remote=$(git config --get "branch.$current_branch.pushRemote" || true)
 if [ -z "$remote" ]; then
   remote=$(git config --get remote.pushDefault || true)
@@ -37,7 +41,7 @@ head_repo=${head_slug##*/}
 owner=$(gh repo view --json owner --jq '.owner.login')
 repo=$(gh repo view --json name --jq '.name')
 
-if ! prs=$(gh pr list --head "$head_owner:$current_branch" --state open --limit 1000 --json number,headRepositoryOwner,headRepository); then
+if ! prs=$(gh pr list --repo "$owner/$repo" --head "$current_branch" --state open --limit 1000 --json number,headRepositoryOwner,headRepository); then
   echo "Failed to list pull requests" >&2
   exit 1
 fi
