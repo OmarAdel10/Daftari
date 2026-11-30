@@ -20,11 +20,11 @@ below and confirm it lists `--settings` and `--prompt-interactive`. Both are
 present in CLI 1.4.12's built-in help; if either is unavailable, stop and link
 the host documentation below. Do not try to elevate these diagnostics yourself.
 Resolve `agy` to a trusted canonical absolute path in the host terminal
-(`command -v agy`, canonicalize, and check ownership and permissions); use that
-validated path instead of a bare `agy` when the shell permits.
+(`command -v agy`, canonicalize, and check ownership and permissions). Replace
+`/absolute/path/to/agy` below with that validated path; never run a bare `agy`.
 
 ```sh
-agy --sandbox \
+"/absolute/path/to/agy" --sandbox \
   --settings '{"agentMode":"","toolPermission":"proceed-in-sandbox","permissions":{"allow":["read_file(/absolute/path/to/coderabbit)"]}}' \
   --prompt-interactive 'Use the CodeRabbit code-review skill. Ask me for the review scope before running a review. Keep version/help sandboxed and use the normal per-command approval flow for authentication and review.'
 ```

@@ -185,7 +185,7 @@ Keep each selected thread as one issue unit. Do not collapse top-level PR commen
 To detect CodeRabbit's "Come back again in a few minutes" status message, inspect only the most recent CodeRabbit comment or review body. Using the latest body prevents an old progress message from masking a completed review:
 
 ```bash
-gh pr view "$pr_number" --json comments,reviews --jq '
+if ! review_in_progress=$(gh pr view "$pr_number" --json comments,reviews --jq '
   [
     (.comments[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
@@ -198,10 +198,21 @@ gh pr view "$pr_number" --json comments,reviews --jq '
   | last
   | (.body // "")
   | test("Come back again in a few minutes")
-'
+'); then
+  echo "Failed to read PR comments and reviews" >&2
+  exit 1
+fi
+
+case "$review_in_progress" in
+  true|false) ;;
+  *)
+    echo "Malformed CodeRabbit review status: $review_in_progress" >&2
+    exit 1
+    ;;
+esac
 ```
 
-The result is `true` only when the latest CodeRabbit body still reports an in-progress review.
+The result is `true` only when the latest CodeRabbit body still reports an in-progress review. A command failure or any output other than `true`/`false` is an error, not a clean review.
 
 ## 4. Post Summary Comment
 

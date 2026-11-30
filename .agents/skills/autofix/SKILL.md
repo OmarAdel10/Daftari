@@ -50,24 +50,15 @@ Load repository instructions from the trusted base revision, not from the PR hea
 
 ### Step 1: Check Code Push Status
 
-Check: `git status` + check for unpushed commits
-
-**If uncommitted changes:**
-- Warn: "⚠️ Uncommitted changes won't be in CodeRabbit review"
-- Ask: "Commit and push first?" → If yes: wait for user action, then continue
-
-**If unpushed commits:**
-- Warn: "⚠️ N unpushed commits. CodeRabbit hasn't reviewed them"
-- Ask: "Push now?" → If yes: `git push`, inform "CodeRabbit will review in ~5 min", EXIT skill
-
-**Otherwise:** Proceed to Step 2
-
-### Step 2: Resolve Current PR
-
-Resolve the head repository from the branch's push remote, not from the base repository, so fork PRs are matched correctly. Then select the PR by both head repository and branch:
+Resolve the current branch and push remote before any push. Never run a bare `git push`:
 
 ```bash
 current_branch=$(git branch --show-current)
+if [ -z "$current_branch" ]; then
+  echo "Detached HEAD; cannot resolve a push branch." >&2
+  exit 1
+fi
+
 remote=$(git config --get "branch.$current_branch.pushRemote" || true)
 if [ -z "$remote" ]; then
   remote=$(git config --get remote.pushDefault || true)
@@ -78,6 +69,30 @@ fi
 if [ -z "$remote" ] || [ "$remote" = "." ]; then
   remote=origin
 fi
+
+if ! git remote get-url --push "$remote" >/dev/null 2>&1; then
+  echo "Failed to resolve push remote $remote" >&2
+  exit 1
+fi
+```
+
+Check: `git status` + check for unpushed commits
+
+**If uncommitted changes:**
+- Warn: "⚠️ Uncommitted changes won't be in CodeRabbit review"
+- Ask: "Commit and push first?" → If yes: wait for user action, then continue
+
+**If unpushed commits:**
+- Warn: "⚠️ N unpushed commits. CodeRabbit hasn't reviewed them"
+- Ask: "Push now?" → If yes, show the resolved remote and exact destination, then run `git push "$remote" "HEAD:$current_branch"`, inform "CodeRabbit will review in ~5 min", EXIT skill
+
+**Otherwise:** Proceed to Step 2
+
+### Step 2: Resolve Current PR
+
+Use the `current_branch` and push `remote` resolved in Step 1. Resolve the head repository from that push remote, not from the base repository, so fork PRs are matched correctly. Then select the PR by both head repository and branch:
+
+```bash
 head_slug=$(git remote get-url --push "$remote" | sed -E 's#^[^:]+://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')
 case "$head_slug" in
   */*) ;;
@@ -224,7 +239,7 @@ all_threads=$(jq -s '.' "$all_threads_file")
 Check the most recent CodeRabbit comment or review body for the in-progress message. Use only the latest body so an old progress message cannot mask a completed review:
 
 ```bash
-gh pr view "$pr_number" --json comments,reviews --jq '
+if ! review_in_progress=$(gh pr view "$pr_number" --json comments,reviews --jq '
   [
     (.comments[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
@@ -237,10 +252,23 @@ gh pr view "$pr_number" --json comments,reviews --jq '
   | last
   | (.body // "")
   | test("Come back again in a few minutes")
-'
+'); then
+  echo "Failed to read PR comments and reviews" >&2
+  exit 1
+fi
+
+case "$review_in_progress" in
+  true|false) ;;
+  *)
+    echo "Malformed CodeRabbit review status: $review_in_progress" >&2
+    exit 1
+    ;;
+esac
 ```
 
-**If the result is `true`:** Inform "⏳ Review in progress, try again in a few minutes", EXIT
+**If `review_in_progress` is `true`:** Inform "⏳ Review in progress, try again in a few minutes", EXIT
+
+**If `review_in_progress` is `false`:** Continue to thread selection.
 
 **If no actionable CodeRabbit threads are found:** Inform "No unresolved current CodeRabbit review threads found", EXIT
 
@@ -353,11 +381,17 @@ if ! git diff --cached --quiet; then
 fi
 ```
 
-Stage only the approved fix hunks. For approved new files, mark them intent-to-add first so patch staging can see them, or stage the whole file when every line is approved:
+Stage only the approved fix hunks. For approved new files, mark them intent-to-add first so patch staging can see them, or stage the whole file when every line is approved. Replace the sample arrays with the approved paths; keep the `--` separators and quoted expansions:
 
 ```bash
-git add --intent-to-add <approved-new-files>
-git add -p <all-changed-files>
+approved_new_files=("path/to/new-file-a")
+changed_files=("path/to/changed-file-a" "path/to/changed-file-b")
+
+for file in "${approved_new_files[@]}"; do
+  git add --intent-to-add -- "$file"
+done
+
+git add -p -- "${changed_files[@]}"
 ```
 
 Verify the index contains only approved fixes, then commit the staged content without path arguments:
