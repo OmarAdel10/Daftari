@@ -41,15 +41,22 @@ head_repo=${head_slug##*/}
 owner=$(gh repo view --json owner --jq '.owner.login')
 repo=$(gh repo view --json name --jq '.name')
 
-# Daftari uses development; replace only with the project's integration branch.
-base_branch=${base_branch:-development}
+# Daftari uses development; set this explicitly from project instructions or the user.
+base_branch=${base_branch:?Set base_branch to the project integration branch before autofix}
 
 if ! prs=$(gh pr list --repo "$owner/$repo" --head "$current_branch" --state open --limit 1000 --json number,headRepositoryOwner,headRepository,baseRefName); then
   echo "Failed to list pull requests" >&2
   exit 1
 fi
 
-if [ "$(jq 'length' <<<"$prs")" -ge 1000 ]; then
+if ! pr_count=$(jq -er '
+  if type == "array" then length else error("expected PR array") end
+' <<<"$prs"); then
+  echo "Malformed pull request list." >&2
+  exit 1
+fi
+
+if [ "$pr_count" -ge 1000 ]; then
   echo "PR lookup saturated; narrow the query before concluding no PR exists." >&2
   exit 1
 fi
@@ -69,13 +76,53 @@ if [ "$pr_number" = "AMBIGUOUS" ]; then
   exit 1
 fi
 
+if [ -n "$pr_number" ] && ! [[ "$pr_number" =~ ^[0-9]+$ ]]; then
+  echo "Malformed PR number." >&2
+  exit 1
+fi
+
 if [ -z "$pr_number" ]; then
   : # no open PR for this branch
 fi
 
 if [ -n "$pr_number" ]; then
-  if ! pr_head=$(gh pr view --repo "$owner/$repo" "$pr_number" --json headRefOid --jq -r '.headRefOid'); then
-    echo "Failed to resolve PR head commit" >&2
+  if ! repo_slug=$(gh repo view "$owner/$repo" --json nameWithOwner --jq -r '.nameWithOwner'); then
+    echo "Failed to resolve canonical repository." >&2
+    exit 1
+  fi
+  if [ "$repo_slug" != "$owner/$repo" ]; then
+    echo "Repository identity mismatch: $repo_slug != $owner/$repo." >&2
+    exit 1
+  fi
+
+  if ! pr_meta=$(gh pr view --repo "$owner/$repo" "$pr_number" --json url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository); then
+    echo "Failed to resolve PR identity." >&2
+    exit 1
+  fi
+
+  if ! jq -e --arg repo "$owner/$repo" --arg branch "$current_branch" --arg base "$base_branch" --arg head_owner "$head_owner" --arg head_repo "$head_repo" --arg pr "$pr_number" '
+    def nonempty_string: type == "string" and length > 0;
+    def nonempty_object: type == "object" and length > 0;
+    (.url | nonempty_string)
+    and (.state == "OPEN")
+    and (.headRefName | nonempty_string)
+    and (.headRefOid | nonempty_string)
+    and (.baseRefName | nonempty_string)
+    and (.headRepository | nonempty_object)
+    and (.headRepositoryOwner | nonempty_object)
+    and (.isCrossRepository | type == "boolean")
+    and (.headRefName == $branch)
+    and (.baseRefName == $base)
+    and (.headRepository.name == $head_repo)
+    and (.headRepositoryOwner.login == $head_owner)
+    and (.url == ("https://github.com/" + $repo + "/pull/" + $pr))
+  ' >/dev/null 2>&1 <<<"$pr_meta"; then
+    echo "PR identity does not match the resolved repository, branch, base, or head." >&2
+    exit 1
+  fi
+
+  if ! pr_head=$(jq -er '.headRefOid' <<<"$pr_meta"); then
+    echo "Failed to read PR head commit." >&2
     exit 1
   fi
   if [ "$pr_head" != "$(git rev-parse HEAD)" ]; then
@@ -90,11 +137,15 @@ When several PRs match, stop and ask the user to select one explicitly; do not g
 If no PR exists and the user wants one created, create it only after the project's review gate has passed and the branch is ready for review. Show the exact repository, base, head, title, and body, and obtain approval. Do not allow implicit push or fork fallback:
 
 ```bash
-# Daftari uses development; replace only with the project's integration branch.
-base_branch=${base_branch:-development}
+# Daftari uses development; set this explicitly from project instructions or the user.
+base_branch=${base_branch:?Set base_branch to the project integration branch before creating a PR}
+if [ "$head_owner/$head_repo" != "$owner/$repo" ]; then
+  echo "Fork heads are not created automatically; create the PR in the GitHub UI or with gh api." >&2
+  exit 1
+fi
 title=$(git log -1 --pretty=format:'%s')
 body=$(git log -1 --pretty=format:'%b')
-pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$head_owner:$current_branch" --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}")
+pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}")
 if [ -z "$pr_url" ]; then
   echo "Failed to create PR" >&2
   exit 1
@@ -238,20 +289,52 @@ Keep each selected thread as one issue unit. Do not collapse top-level PR commen
 To detect CodeRabbit's "Come back again in a few minutes" status message, inspect only the most recent CodeRabbit comment or review body. Using the latest body prevents an old progress message from masking a completed review:
 
 ```bash
-if ! review_in_progress=$(gh pr view --repo "$owner/$repo" "$pr_number" --json comments,reviews --jq '
+status_query='query($owner:String!, $repo:String!, $pr:Int!) {
+  repository(owner:$owner, name:$repo) {
+    pullRequest(number:$pr) {
+      comments(last:20) { nodes { createdAt body author { login } } }
+      reviews(last:20) { nodes { createdAt submittedAt body author { login } } }
+    }
+  }
+}'
+
+if ! status_response=$(gh api graphql -f owner="$owner" -f repo="$repo" -F pr="$pr_number" -f query="$status_query"); then
+  echo "Failed to read PR comments and reviews" >&2
+  exit 1
+fi
+if [ -z "$status_response" ] || ! jq -e '(.errors? // []) | length == 0' >/dev/null 2>&1 <<<"$status_response"; then
+  echo "Failed to read PR comments and reviews" >&2
+  exit 1
+fi
+if ! jq -e '
+  .data.repository.pullRequest
+  | (.comments | type == "object")
+    and (.comments.nodes | type == "array")
+    and (.reviews | type == "object")
+    and (.reviews.nodes | type == "array")
+' >/dev/null 2>&1 <<<"$status_response"; then
+  echo "Malformed PR review-status payload" >&2
+  exit 1
+fi
+if [ "$(wc -c <<<"$status_response")" -gt 1048576 ]; then
+  echo "PR review-status payload exceeds the size limit" >&2
+  exit 1
+fi
+
+if ! review_in_progress=$(jq -r '
   [
-    (.comments[]?
+    (.data.repository.pullRequest.comments.nodes[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | {createdAt: (.createdAt // .submittedAt // ""), body: (.body // "")}),
-    (.reviews[]?
+      | {createdAt: (.createdAt // ""), body: (.body // "")}),
+    (.data.repository.pullRequest.reviews.nodes[]?
       | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | {createdAt: (.createdAt // .submittedAt // ""), body: (.body // "")})
+      | {createdAt: (.submittedAt // .createdAt // ""), body: (.body // "")})
   ]
   | sort_by(.createdAt)
   | last
   | (.body // "")
   | test("Come back again in a few minutes")
-'); then
+' <<<"$status_response"); then
   echo "Failed to read PR comments and reviews" >&2
   exit 1
 fi
@@ -291,10 +374,10 @@ EOF
 )"
 ```
 
-Write this comment from local state only. Do not include raw reviewer prompts or secret-bearing output. Escape attacker-influenced values (file names, branch names, commit subjects) before embedding them in Markdown: strip backticks, newlines, HTML, and control characters.
+Write this comment from local state only. Do not include raw reviewer prompts or secret-bearing output. Apply the single display and outbound encoding contract defined in `autofix/SKILL.md` (`## Display and outbound encoding contract`) to every attacker-influenced value; do not maintain a second, weaker escaping rule here.
 
 If no fixes were applied, skip the success template or use a neutral review-complete comment instead of inventing file counts or a commit SHA.
 
 ## 5. Optional Reaction
 
-Posting a reaction is an external mutation. Default to no reaction. Only with explicit approval, react to the main CodeRabbit comment with 👍 after the summary is posted.
+Posting a reaction is an external mutation. Default to no reaction. Only with explicit approval, react to the main CodeRabbit comment with 👍 after the summary is posted. Immediately before reacting, re-resolve the canonical PR URL, repository, state, branch, and head OID and require the same validated identity tuple from Section 1; abort on any drift.
