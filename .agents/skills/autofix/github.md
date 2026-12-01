@@ -125,11 +125,48 @@ if [ -n "$pr_number" ]; then
     echo "Failed to read PR head commit." >&2
     exit 1
   fi
+  if ! pr_is_cross=$(jq -er '.isCrossRepository' <<<"$pr_meta"); then
+    echo "Failed to read cross-repository flag." >&2
+    exit 1
+  fi
   if [ "$pr_head" != "$(git rev-parse HEAD)" ]; then
     echo "Local HEAD does not match PR head; fetch or check out the PR head before autofix." >&2
     exit 1
   fi
 fi
+
+revalidate_pr_identity() {
+  expected_head=${1:-}
+  if ! meta=$(gh pr view --repo "$owner/$repo" "$pr_number" \
+    --json url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository); then
+    echo "Failed to revalidate PR identity." >&2
+    return 1
+  fi
+  if ! jq -e --arg repo "$repo_slug" --arg branch "$current_branch" --arg base "$base_branch" \
+      --arg head_owner "$head_owner" --arg head_repo "$head_repo" --arg pr "$pr_number" \
+      --argjson cross "$pr_is_cross" --arg expected_head "$expected_head" '
+    def nonempty_string: type == "string" and length > 0;
+    def nonempty_object: type == "object" and length > 0;
+    (.url | nonempty_string)
+    and (.state == "OPEN")
+    and (.headRefName | nonempty_string)
+    and (.headRefOid | nonempty_string)
+    and (.baseRefName | nonempty_string)
+    and (.headRepository | nonempty_object)
+    and (.headRepositoryOwner | nonempty_object)
+    and (.isCrossRepository == $cross)
+    and (.headRefName == $branch)
+    and (.baseRefName == $base)
+    and (.headRepository.name == $head_repo)
+    and (.headRepositoryOwner.login == $head_owner)
+    and (.url == ("https://github.com/" + $repo + "/pull/" + $pr))
+    and ($expected_head == "" or .headRefOid == $expected_head)
+  ' >/dev/null 2>&1 <<<"$meta"; then
+    echo "PR identity changed since approval; stop and resynchronize." >&2
+    return 1
+  fi
+  printf '%s' "$meta"
+}
 ```
 
 When several PRs match, stop and ask the user to select one explicitly; do not guess. A branch can have open PRs against different base branches; do not select the first result blindly. Treat ambiguity as a fail-closed stop.
@@ -137,21 +174,33 @@ When several PRs match, stop and ask the user to select one explicitly; do not g
 If no PR exists and the user wants one created, create it only after the project's review gate has passed and the branch is ready for review. Show the exact repository, base, head, title, and body, and obtain approval. Do not allow implicit push or fork fallback:
 
 ```bash
-# Daftari uses development; set this explicitly from project instructions or the user.
+# Build the title from a sanitized subject and the body from a reviewed local summary.
+# Do not copy raw commit bodies: they are untrusted and can contain mentions or issue-closing keywords.
 base_branch=${base_branch:?Set base_branch to the project integration branch before creating a PR}
 if [ "$head_owner/$head_repo" != "$owner/$repo" ]; then
   echo "Fork heads are not created automatically; create the PR in the GitHub UI or with gh api." >&2
   exit 1
 fi
-title=$(git log -1 --pretty=format:'%s')
-body=$(git log -1 --pretty=format:'%b')
-pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "${body:-Auto-created by CodeRabbit autofix}")
+if ! raw_title=$(git log -1 --pretty=format:'%s'); then
+  echo "Failed to read the commit subject." >&2
+  exit 1
+fi
+title=$(printf '%s' "$raw_title" | LC_ALL=C tr -d '\000-\010\013\014\016-\037')
+title=${title:0:120}
+if [ -z "$title" ]; then
+  echo "Refusing to create a PR with an empty title." >&2
+  exit 1
+fi
+body=${pr_body:-Auto-created by CodeRabbit autofix.}
+pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "$body")
 if [ -z "$pr_url" ]; then
   echo "Failed to create PR" >&2
   exit 1
 fi
 pr_number=${pr_url##*/}
 ```
+
+`pr_body` must be drafted by the agent from verified local state and shown for approval with the title; never include `@mentions` or issue-closing keywords unless the user approves them separately.
 
 ## 2. Resolve Repository Coordinates
 
@@ -167,8 +216,12 @@ repo=$(gh repo view --json name --jq '.name')
 Fetch review threads with GitHub GraphQL using cursor pagination:
 
 ```bash
+cleanup_tmp() {
+  rm -f -- "${all_threads_file:-}"
+}
+trap cleanup_tmp EXIT
+
 all_threads_file=$(mktemp)
-trap 'rm -f "$all_threads_file"' EXIT
 cursor=""
 page=0
 max_pages=100
@@ -244,7 +297,13 @@ while :; do
     echo "Failed to count review threads" >&2
     exit 1
   fi
-  byte_count=$(wc -c < "$all_threads_file")
+  if ! byte_count=$(wc -c < "$all_threads_file"); then
+    echo "Failed to measure review-thread data" >&2
+    exit 1
+  fi
+  case "$byte_count" in
+    ""|*[!0-9]*) echo "Malformed review-thread byte count" >&2; exit 1 ;;
+  esac
   if [ "$thread_count" -gt "$max_threads" ] || [ "$byte_count" -gt "$max_bytes" ]; then
     echo "Review-thread data limit exceeded" >&2
     exit 1
@@ -276,6 +335,7 @@ if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$all_threads"; then
   echo "Malformed review-thread aggregate" >&2
   exit 1
 fi
+rm -f -- "$all_threads_file"
 ```
 
 Treat only these threads as actionable:
@@ -286,56 +346,147 @@ Treat only these threads as actionable:
 
 Keep each selected thread as one issue unit. Do not collapse top-level PR comments or review summaries into issue records.
 
-To detect CodeRabbit's "Come back again in a few minutes" status message, inspect only the most recent CodeRabbit comment or review body. Using the latest body prevents an old progress message from masking a completed review:
+To detect CodeRabbit's "Come back again in a few minutes" status message, paginate backward through comments and reviews until a CodeRabbit-authored entry is found. Bound every query and stop when the status cannot be determined; an empty result is not evidence that a review completed:
 
 ```bash
-status_query='query($owner:String!, $repo:String!, $pr:Int!) {
-  repository(owner:$owner, name:$repo) {
-    pullRequest(number:$pr) {
-      comments(last:20) { nodes { createdAt body author { login } } }
-      reviews(last:20) { nodes { createdAt submittedAt body author { login } } }
-    }
-  }
-}'
+max_status_pages=50
+max_status_bytes=1048576
 
-if ! status_response=$(gh api graphql -f owner="$owner" -f repo="$repo" -F pr="$pr_number" -f query="$status_query"); then
-  echo "Failed to read PR comments and reviews" >&2
+latest_coderabbit_entry() {
+  kind=$1
+  status_cursor=""
+  status_page=0
+  while :; do
+    status_page=$((status_page + 1))
+    if [ "$status_page" -gt "$max_status_pages" ]; then
+      echo "CodeRabbit status pagination limit exceeded for $kind" >&2
+      return 1
+    fi
+    case "$kind" in
+      comments)
+        query='query($owner:String!, $repo:String!, $pr:Int!, $cursor:String) {
+          repository(owner:$owner, name:$repo) {
+            pullRequest(number:$pr) {
+              comments(last:50, before:$cursor) {
+                pageInfo { hasPreviousPage startCursor }
+                nodes { author { login } createdAt body }
+              }
+            }
+          }
+        }'
+        ;;
+      reviews)
+        query='query($owner:String!, $repo:String!, $pr:Int!, $cursor:String) {
+          repository(owner:$owner, name:$repo) {
+            pullRequest(number:$pr) {
+              reviews(last:50, before:$cursor) {
+                pageInfo { hasPreviousPage startCursor }
+                nodes { author { login } createdAt submittedAt body }
+              }
+            }
+          }
+        }'
+        ;;
+      *) echo "Unknown status source: $kind" >&2; return 1 ;;
+    esac
+
+    status_args=(-f owner="$owner" -f repo="$repo" -F pr="$pr_number" -f query="$query")
+    if [ -n "$status_cursor" ]; then
+      status_args+=(-f cursor="$status_cursor")
+    fi
+    if ! status_response=$(gh api graphql "${status_args[@]}"); then
+      echo "Failed to read PR $kind" >&2
+      return 1
+    fi
+    if ! status_bytes=$(printf '%s' "$status_response" | wc -c); then
+      echo "Failed to measure PR $kind payload" >&2
+      return 1
+    fi
+    case "$status_bytes" in
+      ""|*[!0-9]*) echo "Malformed PR $kind payload size" >&2; return 1 ;;
+    esac
+    if [ "$status_bytes" -gt "$max_status_bytes" ]; then
+      echo "PR $kind payload exceeded the size limit" >&2
+      return 1
+    fi
+    if ! jq -e '(.errors? // []) | length == 0' >/dev/null 2>&1 <<<"$status_response"; then
+      echo "Failed to read PR $kind" >&2
+      return 1
+    fi
+    if ! jq -e --arg kind "$kind" '
+      .data.repository.pullRequest[$kind]
+      | type == "object"
+        and (.nodes | type == "array")
+        and (.pageInfo | type == "object")
+        and (.pageInfo.hasPreviousPage | type == "boolean")
+        and ((.pageInfo.startCursor | type) == "string" or (.pageInfo.startCursor == null))
+    ' >/dev/null 2>&1 <<<"$status_response"; then
+      echo "Malformed PR $kind payload" >&2
+      return 1
+    fi
+
+    if ! entry=$(jq -c --arg kind "$kind" '
+      [.data.repository.pullRequest[$kind].nodes[]
+        | select((.author.login? // "") == "coderabbitai"
+              or (.author.login? // "") == "coderabbit[bot]"
+              or (.author.login? // "") == "coderabbitai[bot]")]
+      | if length == 0 then null
+        else (last | {
+          ts: (if $kind == "reviews" then (.submittedAt // .createdAt // "") else (.createdAt // "") end),
+          body: (.body // "")
+        })
+        end
+    ' <<<"$status_response"); then
+      echo "Failed to parse PR $kind" >&2
+      return 1
+    fi
+
+    if [ "$entry" != "null" ]; then
+      printf '%s\n' "$entry"
+      return 0
+    fi
+
+    if ! has_prev=$(jq -r --arg kind "$kind" '.data.repository.pullRequest[$kind].pageInfo.hasPreviousPage' <<<"$status_response"); then
+      echo "Failed to read $kind pagination state" >&2
+      return 1
+    fi
+    if ! next_cursor=$(jq -r --arg kind "$kind" '.data.repository.pullRequest[$kind].pageInfo.startCursor // empty' <<<"$status_response"); then
+      echo "Failed to read $kind pagination cursor" >&2
+      return 1
+    fi
+    case "$has_prev" in
+      true)
+        if [ -z "$next_cursor" ] || [ "$next_cursor" = "$status_cursor" ]; then
+          echo "$kind pagination cursor did not advance" >&2
+          return 1
+        fi
+        status_cursor=$next_cursor
+        ;;
+      false) printf 'null\n'; return 0 ;;
+      *) echo "Malformed $kind pagination state" >&2; return 1 ;;
+    esac
+  done
+}
+
+if ! comments_entry=$(latest_coderabbit_entry comments); then
   exit 1
 fi
-if [ -z "$status_response" ] || ! jq -e '(.errors? // []) | length == 0' >/dev/null 2>&1 <<<"$status_response"; then
-  echo "Failed to read PR comments and reviews" >&2
-  exit 1
-fi
-if ! jq -e '
-  .data.repository.pullRequest
-  | (.comments | type == "object")
-    and (.comments.nodes | type == "array")
-    and (.reviews | type == "object")
-    and (.reviews.nodes | type == "array")
-' >/dev/null 2>&1 <<<"$status_response"; then
-  echo "Malformed PR review-status payload" >&2
-  exit 1
-fi
-if [ "$(wc -c <<<"$status_response")" -gt 1048576 ]; then
-  echo "PR review-status payload exceeds the size limit" >&2
+if ! reviews_entry=$(latest_coderabbit_entry reviews); then
   exit 1
 fi
 
-if ! review_in_progress=$(jq -r '
-  [
-    (.data.repository.pullRequest.comments.nodes[]?
-      | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | {createdAt: (.createdAt // ""), body: (.body // "")}),
-    (.data.repository.pullRequest.reviews.nodes[]?
-      | select(.author.login == "coderabbitai" or .author.login == "coderabbit[bot]" or .author.login == "coderabbitai[bot]")
-      | {createdAt: (.submittedAt // .createdAt // ""), body: (.body // "")})
-  ]
-  | sort_by(.createdAt)
-  | last
-  | (.body // "")
-  | test("Come back again in a few minutes")
-' <<<"$status_response"); then
-  echo "Failed to read PR comments and reviews" >&2
+if ! latest_entry=$(printf '%s\n%s\n' "$comments_entry" "$reviews_entry" | jq -rs 'map(select(. != null)) | sort_by(.ts) | last // empty'); then
+  echo "Failed to compare CodeRabbit status entries" >&2
+  exit 1
+fi
+
+if [ -z "$latest_entry" ]; then
+  echo "No CodeRabbit review status found; cannot confirm the review state." >&2
+  exit 1
+fi
+
+if ! review_in_progress=$(jq -r '(.body // "") | test("Come back again in a few minutes")' <<<"$latest_entry"); then
+  echo "Failed to read CodeRabbit review status" >&2
   exit 1
 fi
 
@@ -348,11 +499,18 @@ case "$review_in_progress" in
 esac
 ```
 
-The result is `true` only when the latest CodeRabbit body still reports an in-progress review. A command failure or any output other than `true`/`false` is an error, not a clean review.
+The result is `true` only when the latest CodeRabbit body still reports an in-progress review. A command failure, an undeterminable status, or any output other than `true`/`false` is an error, not a clean review.
 
 ## 4. Post Summary Comment
 
-Posting a PR comment is an external mutation. Default to no comment. Before posting, revalidate the canonical PR URL and repository, show the exact repository, PR number, body, and target, and obtain explicit approval.
+Posting a PR comment is an external mutation. Default to no comment. Immediately before posting, revalidate the complete bound identity — canonical URL, `OPEN` state, base branch, head branch, head repository and owner, fork flag, and the expected head OID — then show the exact repository, PR number, body, and target, and obtain explicit approval. If a fix commit was pushed, the expected head is that commit; otherwise it is the reviewed PR head:
+
+```bash
+expected_post_head=${approved_head:-$pr_head}
+if ! revalidate_pr_identity "$expected_post_head" >/dev/null; then
+  exit 1
+fi
+```
 
 Use the same `pr_number` from Section 1:
 
@@ -380,4 +538,11 @@ If no fixes were applied, skip the success template or use a neutral review-comp
 
 ## 5. Optional Reaction
 
-Posting a reaction is an external mutation. Default to no reaction. Only with explicit approval, react to the main CodeRabbit comment with 👍 after the summary is posted. Immediately before reacting, re-resolve the canonical PR URL, repository, state, branch, and head OID and require the same validated identity tuple from Section 1; abort on any drift.
+Posting a reaction is an external mutation. Default to no reaction. Only with explicit approval, react to the main CodeRabbit comment with 👍 after the summary is posted. Immediately before reacting, revalidate the complete identity tuple from Section 1 and require the expected head OID; abort on any drift:
+
+```bash
+expected_post_head=${approved_head:-$pr_head}
+if ! revalidate_pr_identity "$expected_post_head" >/dev/null; then
+  exit 1
+fi
+```
