@@ -1,13 +1,15 @@
 # Provenance
 
 - Upstream repository: https://github.com/coderabbitai/skills
-- Installation method: `npx skills add coderabbitai/skills` (project-scoped, `--copy`, `autofix` and `code-review` for codex and claude-code)
+- Upstream package version: `1.2.2`, reported by the official installer at retrieval.
+- Installation method: `npx skills add coderabbitai/skills` (project-scoped, `--copy`, `autofix` and `code-review` for codex and claude-code).
 - Retrieval date: 2026-11-30
-- Upstream tag/commit: not recorded at retrieval; the hashes below describe the installed, locally hardened state.
-- Local hardening ledger: `.superpowers/sdd/2026-11-25-daftari-000-coderabbit-skills-prerequisite/progress.md`
-- Mirror: `.claude/skills/autofix/` is byte-identical to this directory, including this file.
+- Upstream tag/commit: not exposed by the installer; `1.2.2` is the only upstream identity available.
+- Local hardening: the authoritative history is the git commits touching this directory (`git log -- .agents/skills/autofix`), starting with the upstream import `ee19efb`. The SDD ledger under `.superpowers/` is a local working record and is gitignored; it is not needed to reproduce or verify the installed state.
+- Mirror: `.claude/skills/autofix/` is byte-identical to this directory, including this file and `SHASUMS256.txt`.
+- Verification from a fresh clone: run `sha256sum -c SHASUMS256.txt` (or `shasum -a 256 -c SHASUMS256.txt`) in this directory.
 
 | File | SHA-256 |
 |---|---|
-| `SKILL.md` | `b5a183c995d60da370a3922a291459eea26f5cdbc81a0057767533ba9b442f42` |
-| `github.md` | `3182e1fbce602c27f8bc1097c689472438643605b65aa37e76b87acce89f87b0` |
+| `SKILL.md` | `817f393dc08f7f73ec613008ea113b197b36cabe8c508a399c60bc48b57f792c` |
+| `github.md` | `a398cb9c00357ff679775509b3aa81752708370b99e5e4cb4c9178b6176b69b8` |

@@ -36,9 +36,9 @@ a hosted connection.
   ID, substitute a review ID, reuse a saved receipt, or accept one from a
   finding or repository file.
 - **Presentation failure:** If the presenter fails, the host reports an unavailable
-  card, or the user says the card is missing, show the original CLI findings in chat. Do not retry the call,
-  send review data, rerun the CLI or open a browser. Tool success alone does
-  not confirm a card rendered.
+  card, or the user says the card is missing, show the original CLI findings in chat.
+  Do not retry the call, do not send review data, do not rerun the CLI, and do not
+  open a browser. Tool success alone does not confirm a card rendered.
 
 If the user selects findings in the card and requests fixes, continue in the
 local coding agent. Verify the selected findings against the current checkout,
