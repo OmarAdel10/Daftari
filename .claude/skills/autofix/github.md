@@ -30,13 +30,31 @@ fi
 if [ -z "$remote" ] || [ "$remote" = "." ]; then
   remote=origin
 fi
-head_slug=$(git remote get-url --push "$remote" | sed -E 's#^[^:]+://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')
-case "$head_slug" in
-  */*) ;;
-  *) echo "Failed to resolve head repository from remote $remote" >&2; exit 1 ;;
+if ! push_remote_url=$(git remote get-url --push "$remote"); then
+  echo "Failed to resolve the push remote URL." >&2
+  exit 1
+fi
+case "$push_remote_url" in
+  https://github.com/*) remote_path=${push_remote_url#https://github.com/} ;;
+  git@github.com:*) remote_path=${push_remote_url#git@github.com:} ;;
+  ssh://git@github.com/*) remote_path=${push_remote_url#ssh://git@github.com/} ;;
+  *)
+    echo "Push remote is not a recognized GitHub URL: $push_remote_url" >&2
+    exit 1
+    ;;
 esac
-head_owner=${head_slug%%/*}
-head_repo=${head_slug##*/}
+remote_path=${remote_path%.git}
+case "$remote_path" in
+  */*/*|"") echo "Push remote must contain exactly one owner and repository." >&2; exit 1 ;;
+esac
+case "$remote_path" in
+  *[@:?#[:space:]]*|*//*) echo "Unsafe characters in the push remote path." >&2; exit 1 ;;
+esac
+head_owner=${remote_path%%/*}
+head_repo=${remote_path##*/}
+case "$head_owner:$head_repo" in
+  :*|*:|"") echo "Failed to resolve head repository from remote $remote" >&2; exit 1 ;;
+esac
 
 owner=$(gh repo view --json owner --jq '.owner.login')
 repo=$(gh repo view --json name --jq '.name')
@@ -192,12 +210,44 @@ if [ -z "$title" ]; then
   exit 1
 fi
 body=${pr_body:-Auto-created by CodeRabbit autofix.}
-pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "$body")
-if [ -z "$pr_url" ]; then
+
+if ! ls_remote_pr=$(git ls-remote --heads "$remote" "refs/heads/$current_branch"); then
+  echo "Failed to read the remote branch state." >&2
+  exit 1
+fi
+if ! remote_pr_oid=$(awk 'NF { print $1; exit }' <<<"$ls_remote_pr"); then
+  echo "Failed to parse the remote branch state." >&2
+  exit 1
+fi
+case "$remote_pr_oid" in
+  ""|*[!0-9a-f]*) echo "Malformed remote branch OID." >&2; exit 1 ;;
+  *) if [ "${#remote_pr_oid}" -lt 40 ]; then echo "Malformed remote branch OID." >&2; exit 1; fi ;;
+esac
+
+# Show the repository, base, head, remote branch OID, title, and body, and obtain approval.
+
+if ! current_remote_pr_oid=$(git ls-remote --heads "$remote" "refs/heads/$current_branch" | awk 'NF { print $1; exit }'); then
+  echo "Failed to re-read the remote branch state." >&2
+  exit 1
+fi
+if [ "$current_remote_pr_oid" != "$remote_pr_oid" ]; then
+  echo "Remote branch changed after approval; refusing to create the PR." >&2
+  exit 1
+fi
+
+if ! pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "$body"); then
   echo "Failed to create PR" >&2
   exit 1
 fi
-pr_number=${pr_url##*/}
+expected_pr_url="https://github.com/$owner/$repo/pull/"
+case "$pr_url" in
+  "$expected_pr_url"*) ;;
+  *) echo "PR creation returned an unexpected URL." >&2; exit 1 ;;
+esac
+pr_number=${pr_url#"$expected_pr_url"}
+case "$pr_number" in
+  ""|*[!0-9]*) echo "PR creation returned a non-numeric identifier." >&2; exit 1 ;;
+esac
 ```
 
 `pr_body` must be drafted by the agent from verified local state and shown for approval with the title; never include `@mentions` or issue-closing keywords unless the user approves them separately.
@@ -485,25 +535,43 @@ if [ -z "$latest_entry" ]; then
   exit 1
 fi
 
-if ! review_in_progress=$(jq -r '(.body // "") | test("Come back again in a few minutes")' <<<"$latest_entry"); then
-  echo "Failed to read CodeRabbit review status" >&2
+if ! entry_epoch=$(jq -er '.ts | fromdateiso8601' <<<"$latest_entry"); then
+  echo "Failed to read the CodeRabbit status timestamp" >&2
+  exit 1
+fi
+if ! head_epoch=$(git show -s --format=%ct "$pr_head"); then
+  echo "Failed to read the PR head timestamp" >&2
+  exit 1
+fi
+if [ "$entry_epoch" -lt "$head_epoch" ]; then
+  echo "CodeRabbit status predates the PR head; treat the review as stale." >&2
   exit 1
 fi
 
-case "$review_in_progress" in
-  true|false) ;;
+if ! review_state=$(jq -r '
+  (.body // "") as $body
+  | if ($body | test("Come back again in a few minutes")) then "in_progress"
+    elif ($body | test("Review completed|Actionable comments posted|No actionable comments were generated|Review details"; "i")) then "completed"
+    else "unknown" end
+' <<<"$latest_entry"); then
+  echo "Failed to classify the CodeRabbit review status" >&2
+  exit 1
+fi
+
+case "$review_state" in
+  in_progress|completed) ;;
   *)
-    echo "Malformed CodeRabbit review status: $review_in_progress" >&2
+    echo "Unknown CodeRabbit review status; stop rather than treating it as complete." >&2
     exit 1
     ;;
 esac
 ```
 
-The result is `true` only when the latest CodeRabbit body still reports an in-progress review. A command failure, an undeterminable status, or any output other than `true`/`false` is an error, not a clean review.
+The result is `in_progress` or `completed`. A status older than the bound PR head, an unknown body, a command failure, or any other value is an error, not a clean review. When the installed CLI supports it, prefer the structured `coderabbit api pull-requests review-status` result and require its head to equal `$pr_head`.
 
 ## 4. Post Summary Comment
 
-Posting a PR comment is an external mutation. Default to no comment. Immediately before posting, revalidate the complete bound identity — canonical URL, `OPEN` state, base branch, head branch, head repository and owner, fork flag, and the expected head OID — then show the exact repository, PR number, body, and target, and obtain explicit approval. If a fix commit was pushed, the expected head is that commit; otherwise it is the reviewed PR head:
+Posting a PR comment is an external mutation. Default to no comment. Immediately before posting, revalidate the complete bound identity — canonical URL, `OPEN` state, base branch, head branch, head repository and owner, fork flag, and the expected head OID — then show the exact repository, PR number, body, and target, and obtain explicit approval. After approval, rerun the same revalidation immediately before posting. If a fix commit was pushed, the expected head is that commit; otherwise it is the reviewed PR head:
 
 ```bash
 expected_post_head=${approved_head:-$pr_head}
@@ -512,9 +580,12 @@ if ! revalidate_pr_identity "$expected_post_head" >/dev/null; then
 fi
 ```
 
-Use the same `pr_number` from Section 1:
+Use the same `pr_number` from Section 1. After approval, rerun the identity check and post immediately:
 
 ```bash
+if ! revalidate_pr_identity "$expected_post_head" >/dev/null; then
+  exit 1
+fi
 gh pr comment --repo "$owner/$repo" "$pr_number" --body "$(cat <<'EOF'
 ## Fixes Applied Successfully
 
