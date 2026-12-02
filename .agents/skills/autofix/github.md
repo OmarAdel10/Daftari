@@ -120,7 +120,7 @@ if [ -n "$pr_number" ]; then
     exit 1
   fi
 
-  if ! pr_meta=$(gh pr view --repo "$owner/$repo" "$pr_number" --json url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository); then
+  if ! pr_meta=$(gh pr view --repo "$owner/$repo" "$pr_number" --json url,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,headRepositoryOwner,isCrossRepository); then
     echo "Failed to resolve PR identity." >&2
     exit 1
   fi
@@ -133,6 +133,7 @@ if [ -n "$pr_number" ]; then
     and (.headRefName | nonempty_string)
     and (.headRefOid | nonempty_string)
     and (.baseRefName | nonempty_string)
+    and (.baseRefOid | nonempty_string)
     and (.headRepository | nonempty_object)
     and (.headRepositoryOwner | nonempty_object)
     and (.isCrossRepository | type == "boolean")
@@ -150,6 +151,17 @@ if [ -n "$pr_number" ]; then
     echo "Failed to read PR head commit." >&2
     exit 1
   fi
+  if ! base_oid=$(jq -er '.baseRefOid' <<<"$pr_meta"); then
+    echo "Failed to read the canonical PR base commit." >&2
+    exit 1
+  fi
+  case "$base_oid" in
+    ""|*[!0-9a-f]*) echo "Malformed canonical PR base OID." >&2; exit 1 ;;
+  esac
+  if [ "${#base_oid}" -ne 40 ]; then
+    echo "Canonical PR base OID must be a full commit OID." >&2
+    exit 1
+  fi
   if ! pr_is_cross=$(jq -er '.isCrossRepository' <<<"$pr_meta"); then
     echo "Failed to read cross-repository flag." >&2
     exit 1
@@ -163,13 +175,13 @@ fi
 revalidate_pr_identity() {
   expected_head=${1:-}
   if ! meta=$(gh pr view --repo "$owner/$repo" "$pr_number" \
-    --json url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository); then
+    --json url,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,headRepositoryOwner,isCrossRepository); then
     echo "Failed to revalidate PR identity." >&2
     return 1
   fi
   if ! jq -e --arg repo "$repo_slug" --arg branch "$current_branch" --arg base "$base_branch" \
       --arg head_owner "$head_owner" --arg head_repo "$head_repo" --arg pr "$pr_number" \
-      --argjson cross "$pr_is_cross" --arg expected_head "$expected_head" '
+      --argjson cross "$pr_is_cross" --arg expected_head "$expected_head" --arg base_oid "$base_oid" '
     def nonempty_string: type == "string" and length > 0;
     def nonempty_object: type == "object" and length > 0;
     (.url | nonempty_string)
@@ -177,11 +189,13 @@ revalidate_pr_identity() {
     and (.headRefName | nonempty_string)
     and (.headRefOid | nonempty_string)
     and (.baseRefName | nonempty_string)
+    and (.baseRefOid | nonempty_string)
     and (.headRepository | nonempty_object)
     and (.headRepositoryOwner | nonempty_object)
     and (.isCrossRepository == $cross)
     and (.headRefName == $branch)
     and (.baseRefName == $base)
+    and (.baseRefOid == $base_oid)
     and (.headRepository.name == $head_repo)
     and (.headRepositoryOwner.login == $head_owner)
     and (.url == ("https://github.com/" + $repo + "/pull/" + $pr))
@@ -228,17 +242,37 @@ if ! remote_pr_oid=$(awk 'NF { print $1; exit }' <<<"$ls_remote_pr"); then
 fi
 case "$remote_pr_oid" in
   ""|*[!0-9a-f]*) echo "Malformed remote branch OID." >&2; exit 1 ;;
-  *) if [ "${#remote_pr_oid}" -lt 40 ]; then echo "Malformed remote branch OID." >&2; exit 1; fi ;;
+  *) if [ "${#remote_pr_oid}" -ne 40 ]; then echo "Malformed remote branch OID." >&2; exit 1; fi ;;
 esac
+if ! stable_local_head=$(git rev-parse --verify HEAD); then
+  echo "Failed to resolve the stable local HEAD." >&2
+  exit 1
+fi
+if [ "$remote_pr_oid" != "$stable_local_head" ]; then
+  echo "Remote branch does not equal local HEAD; refusing to create a PR from unbound content." >&2
+  exit 1
+fi
 
 # Show the repository, base, head, remote branch OID, title, and body, and obtain approval.
 
-if ! current_remote_pr_oid=$(git ls-remote --heads "$remote" "refs/heads/$current_branch" | awk 'NF { print $1; exit }'); then
+if ! current_ls_remote_pr=$(git ls-remote --heads "$remote" "refs/heads/$current_branch"); then
   echo "Failed to re-read the remote branch state." >&2
+  exit 1
+fi
+if ! current_remote_pr_oid=$(awk 'NF { print $1; exit }' <<<"$current_ls_remote_pr"); then
+  echo "Failed to parse the current remote branch state." >&2
   exit 1
 fi
 if [ "$current_remote_pr_oid" != "$remote_pr_oid" ]; then
   echo "Remote branch changed after approval; refusing to create the PR." >&2
+  exit 1
+fi
+if ! current_local_head=$(git rev-parse --verify HEAD); then
+  echo "Failed to re-read local HEAD." >&2
+  exit 1
+fi
+if [ "$current_local_head" != "$stable_local_head" ]; then
+  echo "Local HEAD changed during approval; refusing to create the PR." >&2
   exit 1
 fi
 
@@ -270,11 +304,11 @@ repo=$(gh repo view --json name --jq '.name')
 
 ## 3. Fetch Thread-Aware CodeRabbit Feedback
 
-Fetch review threads with GitHub GraphQL using cursor pagination:
+Fetch review threads with GitHub GraphQL using cursor pagination. Use the canonical `scan_secret_stream` helper from `SKILL.md`; if this companion is used standalone, copy that helper verbatim or stop. Buffer and scan the PR title plus every selected thread string before displaying any of them:
 
 ```bash
 cleanup_tmp() {
-  rm -f -- "${all_threads_file:-}"
+  rm -f -- "${all_threads_file:-}" "${display_scan_file:-}"
 }
 trap cleanup_tmp EXIT
 
@@ -345,6 +379,17 @@ while :; do
     exit 1
   fi
 
+  if ! page_title=$(jq -er '.data.repository.pullRequest.title | select(type == "string" and length > 0)' <<<"$response"); then
+    echo "Failed to read the PR title." >&2
+    exit 1
+  fi
+  if [ "$page" -eq 1 ]; then
+    pr_title=$page_title
+  elif [ "$page_title" != "$pr_title" ]; then
+    echo "PR title changed during pagination; restart with stable metadata." >&2
+    exit 1
+  fi
+
   if ! jq -c '.data.repository.pullRequest.reviewThreads.nodes[]' <<<"$response" >> "$all_threads_file"; then
     echo "Failed to append review threads" >&2
     exit 1
@@ -358,6 +403,7 @@ while :; do
     echo "Failed to measure review-thread data" >&2
     exit 1
   fi
+  byte_count=${byte_count//[[:space:]]/}
   case "$byte_count" in
     ""|*[!0-9]*) echo "Malformed review-thread byte count" >&2; exit 1 ;;
   esac
@@ -392,16 +438,36 @@ if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$all_threads"; then
   echo "Malformed review-thread aggregate" >&2
   exit 1
 fi
-rm -f -- "$all_threads_file"
+if ! selected_threads=$(jq -c '
+  [.[] | select(
+    .isResolved == false
+    and .isOutdated == false
+    and (.comments.nodes | type == "array" and length > 0)
+    and ((.comments.nodes[0].author.login // "") == "coderabbitai"
+      or (.comments.nodes[0].author.login // "") == "coderabbit[bot]"
+      or (.comments.nodes[0].author.login // "") == "coderabbitai[bot]")
+  )]
+' <<<"$all_threads"); then
+  echo "Failed to select eligible review threads." >&2
+  exit 1
+fi
+
+display_scan_file=$(mktemp) || exit 1
+if ! jq -r -n --arg title "$pr_title" --argjson threads "$selected_threads" '
+  {title: $title, threads: $threads} | .. | strings
+' > "$display_scan_file"; then
+  echo "Failed to buffer review display content." >&2
+  exit 1
+fi
+if ! scan_secret_stream < "$display_scan_file"; then
+  echo "Review display content failed secret screening; all content is withheld." >&2
+  rm -f -- "$display_scan_file"
+  exit 1
+fi
+rm -f -- "$display_scan_file" "$all_threads_file"
 ```
 
-Treat only these threads as actionable:
-
-- root comment author is `coderabbitai`, `coderabbit[bot]`, or `coderabbitai[bot]`
-- `isResolved == false`
-- `isOutdated == false`
-
-Keep each selected thread as one issue unit. Do not collapse top-level PR comments or review summaries into issue records.
+Use only `selected_threads` and the screened `$pr_title` for presentation. Their root bodies, paths, line anchors, and every other selected string were included in the display scan. Apply the Display and outbound encoding contract before rendering; never print raw response JSON or an unencoded title/body/path. Keep each selected thread as one issue unit. Do not collapse top-level PR comments or review summaries into issue records.
 
 This section only inventories threads. Every path from a thread must still pass `validate_review_path`, and every fix requires independent validation and explicit per-change approval before any edit, per the trust boundary above.
 
@@ -461,6 +527,7 @@ latest_coderabbit_entry() {
       echo "Failed to measure PR $kind payload" >&2
       return 1
     fi
+    status_bytes=${status_bytes//[[:space:]]/}
     case "$status_bytes" in
       ""|*[!0-9]*) echo "Malformed PR $kind payload size" >&2; return 1 ;;
     esac
@@ -492,7 +559,8 @@ latest_coderabbit_entry() {
       | if length == 0 then null
         else (last | {
           kind: $kind,
-          ts: (if $kind == "reviews" then (.submittedAt // .createdAt // "") else (.createdAt // "") end),
+          ts: (if $kind == "reviews" then (.submittedAt // "") else (.createdAt // "") end),
+          submitted_at: (if $kind == "reviews" then (.submittedAt // "") else "" end),
           body: (.body // ""),
           commit_oid: (if $kind == "reviews" then (.commit.oid // "") else "" end),
           state: (if $kind == "reviews" then (.state // "") else "" end)
@@ -544,7 +612,7 @@ if [ "$comments_entry" != "null" ]; then
     echo "Failed to classify the CodeRabbit status comment" >&2
     exit 1
   fi
-  if ! comment_ts=$(jq -er '.ts' <<<"$comments_entry"); then
+  if ! comment_ts=$(jq -er '.ts | fromdateiso8601' <<<"$comments_entry"); then
     echo "Failed to read the CodeRabbit comment timestamp" >&2
     exit 1
   fi
@@ -571,11 +639,19 @@ else
     exit 1
   fi
 
-  if ! review_ts=$(jq -er '.ts' <<<"$reviews_entry"); then
-    echo "Failed to read the CodeRabbit review timestamp." >&2
+  if ! submitted_state=$(jq -er '.state' <<<"$reviews_entry"); then
+    echo "Failed to read the CodeRabbit review state." >&2
     exit 1
   fi
-  if [ "$in_progress_comment" = "true" ] && [[ "$comment_ts" > "$review_ts" ]]; then
+  case "$submitted_state" in
+    COMMENTED|APPROVED|CHANGES_REQUESTED) ;;
+    *) echo "CodeRabbit review is not in a terminal submitted state." >&2; exit 1 ;;
+  esac
+  if ! review_ts=$(jq -er '.submitted_at | fromdateiso8601' <<<"$reviews_entry"); then
+    echo "Failed to read a valid CodeRabbit review submission timestamp." >&2
+    exit 1
+  fi
+  if [ "$in_progress_comment" = "true" ] && [ "$comment_ts" -gt "$review_ts" ]; then
     review_state=in_progress
   elif ! review_state=$(jq -r '
     (.body // "")
@@ -597,7 +673,7 @@ case "$review_state" in
 esac
 ```
 
-The result is `in_progress` or `completed`. Completion is accepted only from a CodeRabbit review whose `commit.oid` equals `$pr_head`; comments only detect an in-progress review, because an issue comment carries no commit identity. A different commit, a missing binding, an unknown body, a command failure, or any other value is an error, not a clean review. When the installed CLI supports it, prefer the structured `coderabbit api pull-requests review-status` result and require its head to equal `$pr_head`.
+The result is `in_progress` or `completed`. Completion is accepted only from a CodeRabbit review whose `commit.oid` equals `$pr_head`, whose state is terminal and submitted (`COMMENTED`, `APPROVED`, or `CHANGES_REQUESTED`), and whose `submittedAt` is present and valid; `PENDING` and `DISMISSED` never qualify. Comments only detect a newer in-progress review, because an issue comment carries no commit identity. A different commit, a missing binding, an unknown body, a command failure, or any other value is an error, not a clean review. When the installed CLI supports it, prefer the structured `coderabbit api pull-requests review-status` result and require its head to equal `$pr_head`.
 
 ## 4. Post Summary Comment
 

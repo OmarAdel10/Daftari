@@ -1,0 +1,2 @@
+411961c1d05faa1614bcbfcd1442d82bb2b85e58793ce51e70eae4cc9ac9b8cb  skills/autofix/SKILL.md
+466780fcf8c883a5f30532956b5b08645691a79d6755c8a02cc879de14649aff  skills/autofix/github.md

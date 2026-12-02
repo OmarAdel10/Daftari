@@ -1,0 +1,4 @@
+4fb66b130488c2d3ce940dae693090a19aec23edc425619b3df48d1bbc57480c  skills/code-review/SKILL.md
+2259215248a1a6f95faecd2740a79021342c51134d4593d15bffe67adaa09743  skills/code-review/references/antigravity-sandbox.md
+ce2ac535e72ef198b3ab6e36a6c165b6de9bf6838bafc9232645c89d95ab089b  skills/code-review/references/auth-recovery.md
+cb480d0089b4aefec6501a5356d2de57d6fca1e9a7e5851fe4e50a68d9d57bb8  skills/code-review/references/cli-workflows.md
