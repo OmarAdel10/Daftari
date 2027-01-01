@@ -51,7 +51,34 @@ Reusable GitHub command primitives are also mirrored in [github.md](./github.md)
 Source the canonical security helpers shared with `code-review`:
 
 ```bash
-. "$(dirname "$0")/../code-review/references/security-helpers.sh"
+. "$(dirname "$0")/../code-review/references/security-helpers.md"
+```
+
+```bash
+# Validate CodeRabbit configuration blocks remote_config and includeRemote
+validate_coderabbit_config() {
+  local config_files=(".coderabbit.yaml" ".coderabbit.yml" "coderabbit.yaml" "coderabbit.yml" ".coderabbit.config.ts")
+  local config_file
+  for config_file in "${config_files[@]}"; do
+    if [ -f "$config_file" ]; then
+      case "$config_file" in
+        *.ts)
+          if grep -qE 'remote_config\s*:\s*true|includeRemote\s*:\s*true' "$config_file"; then
+            echo "CodeRabbit config $config_file contains blocked remote_config or includeRemote" >&2
+            return 1
+          fi
+          ;;
+        *)
+          if grep -qE 'remote_config:\s*true|includeRemote:\s*true' "$config_file"; then
+            echo "CodeRabbit config $config_file contains blocked remote_config or includeRemote" >&2
+            return 1
+          fi
+          ;;
+      esac
+    fi
+  done
+  return 0
+}
 ```
 
 ```bash
@@ -191,6 +218,30 @@ Resolve the current branch and push remote before any push. Never run a bare `gi
 current_branch=$(git branch --show-current)
 if [ -z "$current_branch" ]; then
   echo "Detached HEAD; cannot resolve a push branch." >&2
+  exit 1
+fi
+
+# Validate branch name to prevent path traversal and injection
+validate_branch_name() {
+  local branch=$1
+  case "$branch" in
+    "") echo "Branch name is empty" >&2; return 1 ;;
+    -*) echo "Branch name cannot start with -" >&2; return 1 ;;
+    .*) echo "Branch name cannot start with ." >&2; return 1 ;;
+    *..*) echo "Branch name cannot contain .." >&2; return 1 ;;
+    *\~*) echo "Branch name cannot contain ~" >&2; return 1 ;;
+    *:*) echo "Branch name cannot contain :" >&2; return 1 ;;
+    *\?*) echo "Branch name cannot contain ?" >&2; return 1 ;;
+    *\**) echo "Branch name cannot contain *" >&2; return 1 ;;
+    *[\[\\]*) echo "Branch name cannot contain [ or ]" >&2; return 1 ;;
+    *@*) echo "Branch name cannot contain @" >&2; return 1 ;;
+    *[{}]*) echo "Branch name cannot contain { or }" >&2; return 1 ;;
+    *[[:space:]]*) echo "Branch name cannot contain whitespace" >&2; return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+if ! validate_branch_name "$current_branch"; then
   exit 1
 fi
 
@@ -494,7 +545,8 @@ if [ "$current_local_head" != "$stable_local_head" ]; then
   echo "Local HEAD changed during approval; refusing to create the PR." >&2
   exit 1
 fi
-if ! pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "$body"); then
+pr_create_args=(--repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "$body")
+if ! pr_url=$(gh pr create "${pr_create_args[@]}"); then
   echo "Failed to create PR" >&2
   exit 1
 fi

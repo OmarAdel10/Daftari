@@ -64,7 +64,10 @@ in the approved review execution context, and proceed only on `authenticated: tr
 Never start login automatically or access credentials yourself. Examples below
 use the validated absolute path; substitute only the path verified by that procedure.
 
-Check `"/absolute/path/to/coderabbit" review --help` when support for an option is uncertain.
+# Resolve CodeRabbit CLI path once (validated by authentication step)
+CODERABBIT_BIN="${CODERABBIT_BIN:-/absolute/path/to/coderabbit}"
+
+Check `"${CODERABBIT_BIN}" review --help` when support for an option is uncertain.
 If a missing option blocks the requested review scope, report the mismatch and use the official upgrade path.
 
 ### 2. Run Review
@@ -86,7 +89,34 @@ Data handling: the CLI sends code diffs to the CodeRabbit API for analysis. Befo
 **Secret screening.** Source the canonical security helpers shared with `autofix`:
 
 ```bash
-. references/security-helpers.sh
+. references/security-helpers.md
+```
+
+```bash
+# Validate CodeRabbit configuration blocks remote_config and includeRemote
+validate_coderabbit_config() {
+  local config_files=(".coderabbit.yaml" ".coderabbit.yml" "coderabbit.yaml" "coderabbit.yml" ".coderabbit.config.ts")
+  local config_file
+  for config_file in "${config_files[@]}"; do
+    if [ -f "$config_file" ]; then
+      case "$config_file" in
+        *.ts)
+          if grep -qE 'remote_config\s*:\s*true|includeRemote\s*:\s*true' "$config_file"; then
+            echo "CodeRabbit config $config_file contains blocked remote_config or includeRemote" >&2
+            return 1
+          fi
+          ;;
+        *)
+          if grep -qE 'remote_config:\s*true|includeRemote:\s*true' "$config_file"; then
+            echo "CodeRabbit config $config_file contains blocked remote_config or includeRemote" >&2
+            return 1
+          fi
+          ;;
+      esac
+    fi
+  done
+  return 0
+}
 ```
 
 The helpers provide `scan_secret_stream`, `render_safe_stream`, `is_credential_path`, `canonicalize`, and `hash_file`.
@@ -98,6 +128,88 @@ Build the exact scope bytes next: the binary patch of the selected committed ran
 Use one command builder for every review path — initial, authentication recovery, paid continuation, and verification retries — so the approved base and scope rules apply everywhere. Define it before running any example below:
 
 ```bash
+# Validate review directory (called by builder before adding --dir)
+validate_review_dir() {
+  local dir=$1
+  if [ -z "$dir" ]; then
+    return 0
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    canonicalize() { realpath -e -- "$1"; }
+  elif command -v greadlink >/dev/null 2>&1; then
+    canonicalize() { greadlink -f -- "$1"; }
+  else
+    echo "No canonicalization tool found; install realpath or greadlink." >&2
+    return 1
+  fi
+
+  case "$dir" in
+    /*) ;;
+    *) dir="$PWD/$dir" ;;
+  esac
+  dir=${dir%/}
+  local repo_root_lex
+  if ! repo_root_lex=$(git rev-parse --show-toplevel); then
+    echo "Not inside a Git working tree." >&2
+    return 1
+  fi
+  case "$dir" in
+    "$repo_root_lex"|"$repo_root_lex"/*) ;;
+    *) echo "Review directory escapes the repository root." >&2; return 1 ;;
+  esac
+  local probe=$repo_root_lex
+  local rel=${dir#"$repo_root_lex"}
+  rel=${rel#/}
+  if [ -n "$rel" ]; then
+    local saved_ifs=$IFS
+    IFS=/
+    for part in $rel; do
+      probe=$probe/$part
+      if [ -L "$probe" ]; then
+        IFS=$saved_ifs
+        echo "Review directory path contains a symlink: $probe" >&2
+        return 1
+      fi
+    done
+    IFS=$saved_ifs
+  fi
+  if ! dir=$(canonicalize "$dir"); then
+    echo "Review directory does not exist." >&2
+    return 1
+  fi
+  local repo_root
+  if ! repo_root=$(git rev-parse --show-toplevel); then
+    echo "Not inside a Git working tree." >&2
+    return 1
+  fi
+  if ! repo_root=$(canonicalize "$repo_root"); then
+    echo "Failed to canonicalize the repository root." >&2
+    return 1
+  fi
+  case "$dir" in
+    "$repo_root"|"$repo_root"/*) ;;
+    *)
+      echo "Review directory escapes the repository root: $repo_root" >&2
+      return 1
+      ;;
+  esac
+  local review_top
+  if ! review_top=$(git -C "$dir" rev-parse --show-toplevel); then
+    echo "Review directory is not inside a Git working tree." >&2
+    return 1
+  fi
+  if ! review_top=$(canonicalize "$review_top"); then
+    echo "Failed to canonicalize the review directory." >&2
+    return 1
+  fi
+  if [ "$review_top" != "$repo_root" ]; then
+    echo "Review directory belongs to a different repository." >&2
+    return 1
+  fi
+  review_dir=$dir
+  return 0
+}
+
 build_review_args() {
   review_args=(review --agent)
   case "${review_scope:-default}" in
@@ -120,6 +232,9 @@ build_review_args() {
   esac
 
   if [ -n "${review_dir:-}" ]; then
+    if ! validate_review_dir "$review_dir"; then
+      return 1
+    fi
     review_args+=(--dir "$review_dir")
   fi
 
@@ -185,7 +300,7 @@ run_review() {
   # the shell's block unit); exact byte checks enforce 20 MiB. Reaching the
   # measured cap is treated as possible truncation, never clean output.
   if (
-    ulimit -f 20480 && exec "/absolute/path/to/coderabbit" "${review_args[@]}"
+    ulimit -f 20480 && exec "${CODERABBIT_BIN}" "${review_args[@]}"
   ) >"$review_stdout" 2>"$review_stderr"; then
     review_exit_status=0
   else
@@ -241,77 +356,7 @@ failure, follow the linked recovery procedure before asking for login. Only a
 failed sandbox attempt with confirmed host authentication qualifies for one host
 retry; preserve its directory and all arguments. Never retry after review work starts.
 
-If the user asks to review a specific directory, set `review_dir` to the validated path; the builder adds `--dir` exactly once. Reject any symlink component inside the repository before canonicalizing; then canonicalize the path and require it to stay inside the current repository root. Reject traversal, nested repositories, and any path outside that root:
-
-```bash
-if command -v realpath >/dev/null 2>&1; then
-  canonicalize() { realpath -e -- "$1"; }
-elif command -v greadlink >/dev/null 2>&1; then
-  canonicalize() { greadlink -f -- "$1"; }
-else
-  echo "No canonicalization tool found; install realpath or greadlink." >&2
-  exit 1
-fi
-
-case "$review_dir" in
-  /*) ;;
-  *) review_dir="$PWD/$review_dir" ;;
-esac
-review_dir=${review_dir%/}
-if ! repo_root_lex=$(git rev-parse --show-toplevel); then
-  echo "Not inside a Git working tree." >&2
-  exit 1
-fi
-case "$review_dir" in
-  "$repo_root_lex"|"$repo_root_lex"/*) ;;
-  *) echo "Review directory escapes the repository root." >&2; exit 1 ;;
-esac
-probe=$repo_root_lex
-rel=${review_dir#"$repo_root_lex"}
-rel=${rel#/}
-if [ -n "$rel" ]; then
-  saved_ifs=$IFS
-  IFS=/
-  for part in $rel; do
-    probe=$probe/$part
-    if [ -L "$probe" ]; then
-      IFS=$saved_ifs
-      echo "Review directory path contains a symlink: $probe" >&2
-      exit 1
-    fi
-  done
-  IFS=$saved_ifs
-fi
-if ! review_dir=$(canonicalize "$review_dir"); then
-  echo "Review directory does not exist." >&2
-  exit 1
-fi
-if ! repo_root=$(git rev-parse --show-toplevel); then
-  echo "Not inside a Git working tree." >&2
-  exit 1
-fi
-if ! repo_root=$(canonicalize "$repo_root"); then
-  echo "Failed to canonicalize the repository root." >&2
-  exit 1
-fi
-case "$review_dir" in
-  "$repo_root"|"$repo_root"/*) ;;
-  *)
-    echo "Review directory escapes the repository root: $repo_root" >&2
-    exit 1
-    ;;
-esac
-if ! review_top=$(git -C "$review_dir" rev-parse --show-toplevel); then
-  echo "Review directory is not inside a Git working tree." >&2
-  exit 1
-fi
-if ! review_top=$(canonicalize "$review_top"); then
-  echo "Failed to canonicalize the review directory." >&2
-  exit 1
-fi
-if [ "$review_top" != "$repo_root" ]; then
-  echo "Review directory belongs to a different repository." >&2
-  exit 1
+If the user asks to review a specific directory, set `review_dir` to the desired path; the builder validates it (rejecting symlinks, canonicalizing with `realpath -e`, verifying containment inside the repo root, and rejecting traversal) and adds `--dir` exactly once.
 fi
 ```
 

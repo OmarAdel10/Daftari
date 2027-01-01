@@ -24,6 +24,30 @@ if [ -z "$current_branch" ]; then
   echo "Detached HEAD; check out a branch before autofix." >&2
   exit 1
 fi
+
+# Validate branch name to prevent path traversal and injection
+validate_branch_name() {
+  local branch=$1
+  case "$branch" in
+    "") echo "Branch name is empty" >&2; return 1 ;;
+    -*) echo "Branch name cannot start with -" >&2; return 1 ;;
+    .*) echo "Branch name cannot start with ." >&2; return 1 ;;
+    *..*) echo "Branch name cannot contain .." >&2; return 1 ;;
+    *\~*) echo "Branch name cannot contain ~" >&2; return 1 ;;
+    *:*) echo "Branch name cannot contain :" >&2; return 1 ;;
+    *\?*) echo "Branch name cannot contain ?" >&2; return 1 ;;
+    *\**) echo "Branch name cannot contain *" >&2; return 1 ;;
+    *[\[\\]*) echo "Branch name cannot contain [ or ]" >&2; return 1 ;;
+    *@*) echo "Branch name cannot contain @" >&2; return 1 ;;
+    *[{}]*) echo "Branch name cannot contain { or }" >&2; return 1 ;;
+    *[[:space:]]*) echo "Branch name cannot contain whitespace" >&2; return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+if ! validate_branch_name "$current_branch"; then
+  exit 1
+fi
 remote=$(git config --get "branch.$current_branch.pushRemote" || true)
 if [ -z "$remote" ]; then
   remote=$(git config --get remote.pushDefault || true)
@@ -276,7 +300,8 @@ if [ "$current_local_head" != "$stable_local_head" ]; then
   exit 1
 fi
 
-if ! pr_url=$(gh pr create --repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "$body"); then
+pr_create_args=(--repo "$owner/$repo" --base "$base_branch" --head "$current_branch" --title "$title" --body "$body")
+if ! pr_url=$(gh pr create "${pr_create_args[@]}"); then
   echo "Failed to create PR" >&2
   exit 1
 fi
