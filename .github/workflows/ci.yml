@@ -12,10 +12,9 @@ name: CI Checks
 
 on:
   push:
-    branches: ['**']
     tags: ['v*']
   pull_request:
-    branches: ['**']
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 concurrency:
@@ -248,6 +247,16 @@ jobs:
           "C:/ProgramData/chocolatey/bin/yq.exe" --version
           # Add to PATH for subsequent steps
           echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+
+      # Flutter Windows unzip prerequisite (new runner images omit unzip, which flutter-action needs).
+      - name: Install Windows unzip prerequisite
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "Installing unzip via Chocolatey..."
+          choco install unzip -y --no-progress
+          echo "unzip installed successfully"
+          unzip -v
 
       - name: Setup Flutter
         uses: subosito/flutter-action@f2c4f6686ca8e8d6e6d0f28410eeef506ed66aff  # v2.18.0

@@ -811,8 +811,8 @@ void main() {
         expect(find.text('Total'), findsWidgets);
         expect(find.text('EGP 0.00'), findsWidgets);
         expect(find.text('0'), findsWidgets);
-        // MonthCards show loading state - check for month names
-        expect(find.textContaining('2026'), findsWidgets);
+        // MonthCards show loading state - check for current year
+        expect(find.textContaining(now.year.toString()), findsWidgets);
 
         salesBloc.close();
         shiftBloc.close();
